@@ -3,8 +3,8 @@
 # WIRE PROTOCOL — keep in sync with the plugin.
 # This file implements the worker side of the plugin/worker action
 # protocol. The actions are: `version`, `node_list`, `fetch_models`,
-# and the default workflow run. Their input/output shapes are part of
-# the contract.
+# `install_nodes`, and the default workflow run. Their input/output shapes
+# are part of the contract.
 #
 # If you change ANY of:
 #   - the action set (add/remove actions),
@@ -19,7 +19,9 @@
 import json
 import os
 import shutil
+import subprocess
 import time
+import zipfile
 import requests
 import runpod
 
@@ -28,6 +30,8 @@ from model_fetcher import download_one, FetchError
 COMFY_URL = "http://127.0.0.1:8188"
 COMFY_INPUT_DIR = "/comfyui/input"
 COMFY_OUTPUT_DIR = "/comfyui/output"
+CUSTOM_NODES_DIR = "/comfyui/custom_nodes"
+RESTART_FLAG = "/tmp/restart_comfy"
 VOLUME_DIR = "/runpod-volume"
 VOLUME_INPUTS_DIR = os.path.join(VOLUME_DIR, "inputs")
 VOLUME_OUTPUTS_DIR = os.path.join(VOLUME_DIR, "outputs")
@@ -120,13 +124,88 @@ def get_node_list() -> list[str]:
     return list(resp.json().keys())
 
 
-def wait_for_comfy(timeout: int = 300) -> bool:
-    """Poll ComfyUI's /object_info until it answers or the timeout elapses.
+def restart_comfy_and_wait(timeout: int = 180) -> None:
+    """Signal start.sh to restart ComfyUI and wait until /object_info responds."""
+    with open(RESTART_FLAG, "w", encoding="utf-8") as f:
+        f.write("restart\n")
+    time.sleep(1.5)
+    start = time.time()
+    while time.time() - start < timeout:
+        try:
+            resp = requests.get(f"{COMFY_URL}/object_info", timeout=3)
+            if resp.ok:
+                return
+        except requests.RequestException:
+            pass
+        time.sleep(1)
+    raise TimeoutError("ComfyUI did not come back after restart")
 
-    Used by the ``ping`` action so the cold-start wait happens under the
-    plugin's "Waiting for worker..." message instead of leaking into the
-    next step ("Checking custom nodes...").
-    """
+
+def _install_requirements_if_present(node_dir: str) -> None:
+    req_path = os.path.join(node_dir, "requirements.txt")
+    if os.path.isfile(req_path):
+        print(f"[RunOnRunpod] Installing requirements from {req_path}")
+        subprocess.run(
+            ["pip", "install", "-r", req_path],
+            check=True,
+        )
+
+
+def run_install_nodes(job_input: dict) -> dict:
+    """Install missing custom nodes from git URLs or S3 zip archives, then restart ComfyUI."""
+    nodes = job_input.get("nodes", []) or []
+    os.makedirs(CUSTOM_NODES_DIR, exist_ok=True)
+    installed = []
+
+    for item in nodes:
+        name = os.path.basename(item.get("name", "")).strip()
+        if not name:
+            continue
+        dest_dir = os.path.join(CUSTOM_NODES_DIR, name)
+        mode = item.get("mode")
+
+        if mode == "git":
+            url = item.get("url", "").strip()
+            if not url:
+                raise RuntimeError(f"Missing git url for node {name}")
+            if os.path.isdir(os.path.join(dest_dir, ".git")):
+                print(f"[RunOnRunpod] Updating git node {name} ({url})")
+                subprocess.run(["git", "-C", dest_dir, "pull", "--ff-only"], check=True)
+            else:
+                if os.path.exists(dest_dir):
+                    shutil.rmtree(dest_dir)
+                print(f"[RunOnRunpod] Cloning git node {name} from {url}")
+                subprocess.run(["git", "clone", "--depth", "1", url, dest_dir], check=True)
+            _install_requirements_if_present(dest_dir)
+            installed.append({"name": name, "mode": "git", "status": "ok"})
+
+        elif mode == "zip":
+            s3_key = item.get("s3_key", "").strip()
+            if not s3_key:
+                raise RuntimeError(f"Missing s3_key for node {name}")
+            vol_zip = os.path.join(VOLUME_DIR, s3_key)
+            if not os.path.isfile(vol_zip):
+                raise RuntimeError(f"Zip archive not found on volume: {vol_zip}")
+            if os.path.exists(dest_dir):
+                shutil.rmtree(dest_dir)
+            os.makedirs(dest_dir, exist_ok=True)
+            print(f"[RunOnRunpod] Extracting {vol_zip} -> {dest_dir}")
+            with zipfile.ZipFile(vol_zip, "r") as zf:
+                zf.extractall(dest_dir)
+            _install_requirements_if_present(dest_dir)
+            installed.append({"name": name, "mode": "zip", "status": "ok"})
+
+        else:
+            raise RuntimeError(f"Unknown install mode '{mode}' for node {name}")
+
+    if installed:
+        restart_comfy_and_wait()
+
+    return {"installed": installed, "node_list": get_node_list()}
+
+
+def wait_for_comfy(timeout: int = 300) -> bool:
+    """Poll ComfyUI's /object_info until it answers or the timeout elapses."""
     start = time.time()
     while time.time() - start < timeout:
         try:
@@ -140,13 +219,7 @@ def wait_for_comfy(timeout: int = 300) -> bool:
 
 
 def run_fetch_models(job: dict, job_input: dict) -> dict:
-    """Download models from their source URLs onto the network volume.
-
-    Emits progress via runpod.serverless.progress_update after each file so
-    the plugin can stream per-file status back to the user. Returns a final
-    summary dict with per-file results — files that failed are reported as
-    ``status: failed`` so the client can fall back to a local upload for them.
-    """
+    """Download models from their source URLs onto the network volume."""
     downloads = job_input.get("downloads", []) or []
     hf_token = job_input.get("hf_token") or None
     civitai_key = job_input.get("civitai_key") or None
@@ -154,7 +227,6 @@ def run_fetch_models(job: dict, job_input: dict) -> dict:
     total = len(downloads)
     results: list[dict] = []
 
-    # Initial progress so the client sees the worker has picked up the job.
     runpod.serverless.progress_update(
         job,
         {"action": "fetch_models", "total": total, "current_index": 0, "results": []},
@@ -162,7 +234,6 @@ def run_fetch_models(job: dict, job_input: dict) -> dict:
 
     for idx, descriptor in enumerate(downloads):
         filename = os.path.basename(descriptor.get("dest_path", ""))
-        # Send a "downloading" update before starting the file.
         runpod.serverless.progress_update(
             job,
             {
@@ -184,8 +255,6 @@ def run_fetch_models(job: dict, job_input: dict) -> dict:
             print(f"[RunOnRunpod] fetch_models: {filename} unexpected error: {e}")
             results.append({"filename": filename, "status": "failed", "error": str(e)})
 
-        # After the file, push an update with the completed slot so the
-        # client's per-file list can advance even before the next file starts.
         runpod.serverless.progress_update(
             job,
             {
@@ -204,11 +273,6 @@ def handler(job):
     try:
         job_input = job["input"]
 
-        # Version action — combines liveness (waits for ComfyUI to be
-        # reachable so the plugin's "Waiting for worker..." message
-        # covers the full cold-start) with the full version manifest.
-        # The plugin uses protocol_version for a strict equality check;
-        # the rest is informational and shown in the sidebar.
         if job_input.get("action") == "version":
             ready = wait_for_comfy()
             try:
@@ -232,41 +296,36 @@ def handler(job):
                 "comfyui_version": os.environ.get("COMFYUI_VERSION", "unknown"),
             }
 
-        # Return node list if requested
         if job_input.get("action") == "node_list":
             return {"node_list": get_node_list()}
 
-        # Fetch missing models from their original source (HF/CivitAI/Manager URLs)
-        # directly onto the network volume. See routes.py _submit_fetch_models.
         if job_input.get("action") == "fetch_models":
             return run_fetch_models(job, job_input)
+
+        if job_input.get("action") == "install_nodes":
+            return run_install_nodes(job_input)
 
         workflow = job_input["workflow"]
         input_files = job_input.get("input_files", {})
         timestamp = time.strftime("%Y%m%d%H%M%S")
         job_prefix = f"{timestamp}_{job['id']}"
 
-        # Copy input files from network volume
         if input_files:
             copy_inputs(input_files)
 
-        # Submit workflow to local ComfyUI
         print("[RunOnRunpod] Submitting workflow to ComfyUI...")
         prompt_id = queue_workflow(workflow)
         print(f"[RunOnRunpod] Prompt ID: {prompt_id}")
 
-        # Poll for completion
         print("[RunOnRunpod] Waiting for completion...")
         result = poll_completion(prompt_id)
 
-        # Check for errors in execution
         status_data = result.get("status", {})
         if status_data.get("status_str") == "error":
             messages = status_data.get("messages", [])
             error_msg = str(messages) if messages else "Workflow execution failed"
             return {"error": error_msg}
 
-        # Collect and save outputs to network volume
         output_files = collect_outputs(result)
         print(f"[RunOnRunpod] Found {len(output_files)} output file(s)")
 
