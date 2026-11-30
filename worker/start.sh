@@ -27,16 +27,42 @@ if [ -n "$EXTRA_CUSTOM_NODES_URL" ]; then
     done < /tmp/extra_custom_nodes.txt
 fi
 
-# Start ComfyUI in background
-echo "[RunOnRunpod] Starting ComfyUI..."
-python3 /comfyui/main.py --listen 127.0.0.1 --port 8188 --disable-auto-launch --use-flash-attention --cache-none &
+wait_for_comfy_local() {
+    echo "[RunOnRunpod] Waiting for ComfyUI to be ready..."
+    until curl -s http://127.0.0.1:8188/system_stats > /dev/null 2>&1; do
+        sleep 1
+    done
+    echo "[RunOnRunpod] ComfyUI is ready"
+}
 
-# Wait for ComfyUI to be ready
-echo "[RunOnRunpod] Waiting for ComfyUI to be ready..."
-until curl -s http://127.0.0.1:8188/system_stats > /dev/null 2>&1; do
-    sleep 1
-done
-echo "[RunOnRunpod] ComfyUI is ready"
+run_comfy_loop() {
+    rm -f /tmp/restart_comfy /tmp/stop_comfy_loop
+    while [ ! -f /tmp/stop_comfy_loop ]; do
+        echo "[RunOnRunpod] Starting ComfyUI..."
+        python3 /comfyui/main.py --listen 127.0.0.1 --port 8188 --disable-auto-launch --use-flash-attention --cache-none &
+        COMFY_PID=$!
+        wait_for_comfy_local
+
+        while kill -0 "$COMFY_PID" 2>/dev/null; do
+            if [ -f /tmp/restart_comfy ]; then
+                rm -f /tmp/restart_comfy
+                echo "[RunOnRunpod] Restarting ComfyUI for newly installed nodes..."
+                kill "$COMFY_PID" 2>/dev/null || true
+                wait "$COMFY_PID" 2>/dev/null || true
+                break
+            fi
+            sleep 1
+        done
+
+        if [ -f /tmp/stop_comfy_loop ]; then
+            kill "$COMFY_PID" 2>/dev/null || true
+            wait "$COMFY_PID" 2>/dev/null || true
+            break
+        fi
+    done
+}
+
+run_comfy_loop &
 
 # Start RunPod handler
 echo "[RunOnRunpod] Starting handler..."
