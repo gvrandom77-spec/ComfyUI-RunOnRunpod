@@ -578,6 +578,7 @@ async def _check_node_compatibility(
         output = await _runpod_action(endpoint_id, api_key, "node_list")
     except Exception as e:
         raise _SubmitError(f"Node check failed: {e}", 500, log=f"Node list check failed: {e}")
+
     worker_nodes = set(output.get("node_list", []))
     workflow_nodes = {node.get("class_type") for node in workflow.values() if node.get("class_type")}
     missing_nodes = sorted(workflow_nodes - worker_nodes)
@@ -586,14 +587,20 @@ async def _check_node_compatibility(
         still_missing_local = await _install_missing_nodes_from_local(
             endpoint_id, api_key, settings, bucket, missing_nodes, prep_id
         )
-        refreshed = await _runpod_action(endpoint_id, api_key, "node_list")
-        worker_nodes = set(refreshed.get("node_list", []))
-        missing_nodes = sorted((workflow_nodes - worker_nodes) | set(still_missing_local))
+        for _ in range(5):
+            try:
+                refreshed = await _runpod_action(endpoint_id, api_key, "node_list")
+                worker_nodes = set(refreshed.get("node_list", []))
+                missing_nodes = sorted((workflow_nodes - worker_nodes) | set(still_missing_local))
+                if not missing_nodes:
+                    break
+            except Exception as e:
+                print(_PREFIX, f"Waiting for worker node_list after restart: {e}")
+            await asyncio.sleep(3)
 
     if missing_nodes:
         msg = f"Missing custom nodes on worker: {', '.join(missing_nodes)}"
         raise _SubmitError(msg, log=msg)
-
 
 async def _upload_input_files(settings: dict, bucket: str, workflow: dict, prep_id: str) -> dict:
     """Upload every LoadImage/LoadVideo/etc. referenced by the workflow."""
