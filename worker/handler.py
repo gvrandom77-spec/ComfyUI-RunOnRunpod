@@ -125,19 +125,26 @@ def get_node_list() -> list[str]:
 
 
 def restart_comfy_and_wait(timeout: int = 180) -> None:
-    """Signal start.sh to restart ComfyUI and wait until /object_info responds."""
+    """Signal start.sh to restart ComfyUI and wait until the new process responds."""
     with open(RESTART_FLAG, "w", encoding="utf-8") as f:
         f.write("restart\n")
-    time.sleep(1.5)
-    start = time.time()
-    while time.time() - start < timeout:
+
+    # Даём start.sh время подхватить флаг и погасить старый процесс ComfyUI
+    time.sleep(3)
+    deadline = time.time() + timeout
+    saw_restart = False
+
+    while time.time() < deadline:
         try:
             resp = requests.get(f"{COMFY_URL}/object_info", timeout=3)
-            if resp.ok:
+            if resp.ok and saw_restart:
+                time.sleep(2)
                 return
         except requests.RequestException:
-            pass
+            # Старый ComfyUI упал / перезапускается — ждём подъёма нового
+            saw_restart = True
         time.sleep(1)
+
     raise TimeoutError("ComfyUI did not come back after restart")
 
 
