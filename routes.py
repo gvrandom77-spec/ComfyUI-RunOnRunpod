@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import re
+import subprocess
+import zipfile
 
 import aiohttp
 from aiohttp import web
@@ -34,7 +36,7 @@ PLUGIN_VERSION = _read_plugin_version()
 # Wire-protocol version. Bump this whenever the plugin/worker action
 # protocol changes (action set, input/output shapes, error format).
 # MUST be kept in sync with `ARG PROTOCOL_VERSION` in worker/Dockerfile.
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 
 # In-memory state for active jobs: {job_id: asyncio.Task}
@@ -87,6 +89,7 @@ MODEL_NODE_FIELDS = {
     "UpscaleModelLoader": ("model_name", "upscale_models"),
 }
 
+_SKIP_ZIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".idea", ".vscode"}
 
 
 def _get_input_directory() -> str:
@@ -113,6 +116,83 @@ def _get_output_directory() -> str:
             "..",
             "output",
         )
+
+
+def _get_local_custom_nodes_dir() -> str:
+    """Return ComfyUI's custom_nodes directory path."""
+    try:
+        import folder_paths
+        for p in folder_paths.get_folder_paths("custom_nodes"):
+            if os.path.isdir(p):
+                return p
+    except Exception:
+        pass
+    return os.path.abspath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    )
+
+
+def _find_local_node_folder(class_type: str) -> tuple[str, str] | None:
+    """Find (node_folder_name, full_folder_path) on local PC for a missing class_type."""
+    custom_nodes_root = _get_local_custom_nodes_dir()
+    if not os.path.isdir(custom_nodes_root):
+        return None
+
+    needle = class_type.lower().replace(" ", "_")
+    candidates = []
+    for entry in sorted(os.listdir(custom_nodes_root)):
+        full = os.path.join(custom_nodes_root, entry)
+        if not os.path.isdir(full) or entry.startswith("."):
+            continue
+        candidates.append((entry, full))
+        if entry.lower() == needle or needle in entry.lower():
+            return entry, full
+
+    for entry, full in candidates:
+        for root, dirs, files in os.walk(full):
+            dirs[:] = [d for d in dirs if d not in _SKIP_ZIP_DIRS]
+            for fname in files:
+                if not fname.endswith(".py"):
+                    continue
+                fpath = os.path.join(root, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        if class_type in f.read():
+                            return entry, full
+                except OSError:
+                    continue
+    return None
+
+
+def _get_git_remote_url(folder_path: str) -> str | None:
+    """Return git origin URL for a local custom node folder if present."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", folder_path, "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        url = (res.stdout or "").strip()
+        if res.returncode == 0 and url:
+            return url
+    except Exception:
+        pass
+    return None
+
+
+def _zip_node_folder(folder_path: str, zip_path: str) -> None:
+    """Zip a custom node folder excluding git/cache/venv directories."""
+    os.makedirs(os.path.dirname(zip_path), exist_ok=True)
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, files in os.walk(folder_path):
+            dirs[:] = [d for d in dirs if d not in _SKIP_ZIP_DIRS]
+            for fname in files:
+                if fname.endswith(".pyc"):
+                    continue
+                full_file = os.path.join(root, fname)
+                rel_arc = os.path.relpath(full_file, folder_path)
+                zf.write(full_file, rel_arc)
 
 
 def _find_model_file(subdir: str, filename: str) -> str | None:
@@ -145,7 +225,6 @@ def _scan_model_files(workflow: dict) -> dict:
         fields = MODEL_NODE_FIELDS.get(class_type)
         if fields is None:
             continue
-        # Normalize to list of (field, subdir) tuples
         if isinstance(fields, tuple):
             fields = [fields]
         inputs = node.get("inputs", {})
@@ -195,7 +274,6 @@ async def verify_settings(request):
     settings = data.get("settings", {})
     results = {"runpod_api": False, "s3_storage": False, "errors": []}
 
-    # Check RunPod API key + endpoint
     api_key = settings.get("apiKey", "")
     endpoint_id = settings.get("endpointId", "")
     if not api_key or not endpoint_id:
@@ -216,7 +294,6 @@ async def verify_settings(request):
         except Exception as e:
             results["errors"].append(f"RunPod API error: {e}")
 
-    # Check S3 credentials + bucket
     bucket = settings.get("bucketName", "")
     s3_access = settings.get("s3AccessKey", "")
     s3_secret = settings.get("s3SecretKey", "")
@@ -232,18 +309,12 @@ async def verify_settings(request):
             results["errors"].append(f"S3 storage error: {e}")
 
     if results["errors"]:
-        print(_PREFIX,f"Verify failed: {results['errors']}")
+        print(_PREFIX, f"Verify failed: {results['errors']}")
     return web.json_response(results)
 
 
 def _extract_error(result: dict, default: str = "Unknown error") -> str:
-    """Pull an error string out of a RunPod status response.
-
-    RunPod may surface the error at the top level, inside ``output`` when
-    the worker returns ``{"error": ...}``, or not at all. ``output`` may
-    legitimately be ``None`` (FAILED jobs with no worker output), so a
-    straight ``.get("output", {}).get(...)`` chain is unsafe.
-    """
+    """Pull an error string out of a RunPod status response."""
     top = result.get("error")
     if top:
         return str(top)
@@ -285,13 +356,7 @@ async def _poll_runpod_job(
     job_id: str,
     on_progress=None,
 ) -> dict:
-    """Poll /status until the job reaches a terminal state. On success
-    return the COMPLETED output dict; on failure raise RuntimeError.
-
-    If ``on_progress`` is given, invoke it with the IN_PROGRESS output
-    payload each time it changes, and also once with the final COMPLETED
-    output so callers that race past IN_PROGRESS still see the last state.
-    """
+    """Poll /status until the job reaches a terminal state."""
     headers = {"Authorization": f"Bearer {api_key}"}
     last_progress = None
     delay = 0.2
@@ -365,24 +430,18 @@ async def submit_job(request):
     try:
         return await _do_submit(data)
     finally:
-        # Always discard so a cancelled prep doesn't leak its flag into
-        # a future submit that happens to pick the same prep_id.
         _active_preps.discard(prep_id)
         _cancelled_preps.discard(prep_id)
 
 
 class _SubmitError(Exception):
-    """Raised by submit-phase helpers to abort with a JSON error response.
-
-    Carries the status code and the user-facing message; the orchestrator
-    catches it, logs, and turns it into a ``web.json_response``.
-    """
+    """Raised by submit-phase helpers to abort with a JSON error response."""
 
     def __init__(self, message: str, status: int = 400, *, log: str | None = None):
         super().__init__(message)
         self.message = message
         self.status = status
-        self.log = log  # separate verbose line for the server log
+        self.log = log
 
 
 def _raise_if_cancelled(prep_id: str, stage: str) -> None:
@@ -427,11 +486,7 @@ async def _validate_s3(settings: dict, bucket: str):
 
 
 async def _fetch_and_check_worker_version(endpoint_id: str, api_key: str) -> dict:
-    """Ping the worker and enforce strict protocol version equality.
-
-    Also caches the result in ``_last_worker_info`` and pushes a
-    ``worker_info`` event so the sidebar renders immediately.
-    """
+    """Ping the worker and enforce strict protocol version equality."""
     try:
         version_output = await _runpod_action(endpoint_id, api_key, "version")
     except Exception as e:
@@ -465,7 +520,60 @@ async def _fetch_and_check_worker_version(endpoint_id: str, api_key: str) -> dic
     return version_output
 
 
-async def _check_node_compatibility(endpoint_id: str, api_key: str, workflow: dict) -> None:
+async def _install_missing_nodes_from_local(
+    endpoint_id: str,
+    api_key: str,
+    settings: dict,
+    bucket: str,
+    missing_nodes: list[str],
+    prep_id: str,
+) -> list[str]:
+    """Ship missing nodes from local PC (git URL first, else zip to S3)."""
+    seen_folders: set[str] = set()
+    install_payload: list[dict] = []
+    unresolved: list[str] = []
+
+    for class_type in missing_nodes:
+        _raise_if_cancelled(prep_id, "node auto-install")
+        found = _find_local_node_folder(class_type)
+        if not found:
+            unresolved.append(class_type)
+            continue
+        folder_name, folder_path = found
+        if folder_name in seen_folders:
+            continue
+        seen_folders.add(folder_name)
+
+        git_url = _get_git_remote_url(folder_path)
+        if git_url:
+            print(_PREFIX, f"Found local node '{folder_name}' -> git {git_url}")
+            install_payload.append({"name": folder_name, "mode": "git", "url": git_url})
+        else:
+            _send_event("progress", {"prep_id": prep_id, "message": f"Packing node: {folder_name}..."})
+            tmp_zip = os.path.join(_get_input_directory(), "_runonrunpod_nodes", f"{folder_name}.zip")
+            await asyncio.to_thread(_zip_node_folder, folder_path, tmp_zip)
+            s3_key = f"custom_nodes_zip/{folder_name}.zip"
+            _send_event("progress", {"prep_id": prep_id, "message": f"Uploading node: {folder_name}..."})
+            await asyncio.to_thread(upload_file, _s3_settings(settings), bucket, s3_key, tmp_zip)
+            install_payload.append({"name": folder_name, "mode": "zip", "s3_key": s3_key})
+
+    if install_payload:
+        _send_event("progress", {"prep_id": prep_id, "message": "Installing missing nodes on worker..."})
+        out = await _runpod_action(endpoint_id, api_key, "install_nodes", {"nodes": install_payload})
+        worker_nodes = set(out.get("node_list", []))
+        return [ct for ct in unresolved if ct not in worker_nodes]
+
+    return unresolved
+
+
+async def _check_node_compatibility(
+    endpoint_id: str,
+    api_key: str,
+    workflow: dict,
+    settings: dict | None = None,
+    bucket: str = "",
+    prep_id: str = "",
+) -> None:
     try:
         output = await _runpod_action(endpoint_id, api_key, "node_list")
     except Exception as e:
@@ -473,16 +581,22 @@ async def _check_node_compatibility(endpoint_id: str, api_key: str, workflow: di
     worker_nodes = set(output.get("node_list", []))
     workflow_nodes = {node.get("class_type") for node in workflow.values() if node.get("class_type")}
     missing_nodes = sorted(workflow_nodes - worker_nodes)
+
+    if missing_nodes and settings and bucket:
+        still_missing_local = await _install_missing_nodes_from_local(
+            endpoint_id, api_key, settings, bucket, missing_nodes, prep_id
+        )
+        refreshed = await _runpod_action(endpoint_id, api_key, "node_list")
+        worker_nodes = set(refreshed.get("node_list", []))
+        missing_nodes = sorted((workflow_nodes - worker_nodes) | set(still_missing_local))
+
     if missing_nodes:
         msg = f"Missing custom nodes on worker: {', '.join(missing_nodes)}"
         raise _SubmitError(msg, log=msg)
 
 
 async def _upload_input_files(settings: dict, bucket: str, workflow: dict, prep_id: str) -> dict:
-    """Upload every LoadImage/LoadVideo/etc. referenced by the workflow.
-
-    Returns a ``{filename: s3_key}`` mapping the worker can read back.
-    """
+    """Upload every LoadImage/LoadVideo/etc. referenced by the workflow."""
     input_files: dict[str, str] = {}
     input_file_refs = _scan_input_files(workflow)
     if not input_file_refs:
@@ -522,11 +636,7 @@ async def _identify_missing_models(
 
 
 def _workflow_metadata_descriptor(subdir: str, filename: str, wm: dict | None) -> dict | None:
-    """Build a worker download descriptor from workflow-author metadata.
-
-    Returns None if the metadata doesn't provide a usable URL. Workflow
-    metadata is authoritative — it's tried before any third-party lookup.
-    """
+    """Build a worker download descriptor from workflow-author metadata."""
     if not wm or not wm.get("url"):
         return None
     url = wm["url"]
@@ -545,13 +655,7 @@ async def _resolve_model_sources(
     settings: dict,
     prep_id: str,
 ) -> tuple[list[dict], list[tuple[str, str, str]], dict[str, tuple[str, str, str]]]:
-    """Split every missing model into worker-fetch vs local-upload buckets.
-
-    Preference order: workflow metadata → opt-in lookup chain (Manager /
-    HF cache / CivitAI) → local upload. A model that can be fetched by
-    the worker AND has a local copy gets recorded in ``worker_fallbacks``
-    so a worker failure can fall back to a local upload.
-    """
+    """Split every missing model into worker-fetch vs local-upload buckets."""
     use_source = settings.get("downloadModelsFromTheSource", False)
     civitai_key = settings.get("civitaiApiKey") or None
 
@@ -594,8 +698,7 @@ def _build_model_status(
     upload_queue: list[tuple[str, str, str]],
 ) -> tuple[list[str], dict[str, dict]]:
     """Seed a single ordered list + status map covering every planned
-    worker fetch and local upload, so the job card can show one unified
-    per-file list with icons.
+    worker fetch and local upload.
     """
     planned_order: list[str] = []
     model_status: dict[str, dict] = {}
@@ -612,9 +715,7 @@ def _build_model_status(
 
 
 def _make_progress_emitter(prep_id: str, planned_order: list[str], model_status: dict[str, dict]):
-    """Return an ``emit(label)`` closure that sends a ``fetch_progress``
-    event reflecting the current state of ``model_status``.
-    """
+    """Return an ``emit(label)`` closure that sends a ``fetch_progress`` event."""
     def emit(label: str) -> None:
         ordered = [model_status[f] for f in planned_order]
         done = sum(1 for r in ordered if r.get("status") == "done")
@@ -639,9 +740,7 @@ async def _run_worker_fetches(
     model_status: dict[str, dict],
     emit_progress,
 ) -> None:
-    """Drive the worker's ``fetch_models`` action and, for any files the
-    worker couldn't pull, append a local-upload fallback to ``upload_queue``.
-    """
+    """Drive the worker's ``fetch_models`` action and queue fallbacks."""
     def _on_fetch_progress(output: dict) -> None:
         by_name = {r.get("filename"): r for r in (output.get("results") or [])}
         current = output.get("current_filename") or ""
@@ -670,8 +769,6 @@ async def _run_worker_fetches(
         )
     except Exception as e:
         print(_PREFIX, f"fetch_models action failed: {e}")
-        # Full action failure — mark every planned download as failed
-        # so the fallback loop below re-routes them to local upload.
         fetch_output = {"results": [
             {"filename": os.path.basename(d["dest_path"]), "status": "failed", "error": str(e)}
             for d in worker_downloads
@@ -700,11 +797,7 @@ async def _upload_local_models(
     model_status: dict[str, dict],
     emit_progress,
 ) -> None:
-    """Upload every (subdir, filename, local_path) in the queue to S3.
-
-    Updates ``model_status`` in place and emits a per-file progress
-    event while each upload is in flight.
-    """
+    """Upload every (subdir, filename, local_path) in the queue to S3."""
     if not upload_queue:
         return
     emit_progress("Uploading models")
@@ -749,9 +842,7 @@ async def _prepare_models(
     api_key: str,
     prep_id: str,
 ) -> None:
-    """Orchestrate the full model-preparation phase:
-    scan → resolve sources → worker fetches → local uploads.
-    """
+    """Orchestrate the full model-preparation phase."""
     model_refs = _scan_model_files(workflow)
     if not model_refs:
         return
@@ -840,7 +931,7 @@ async def _do_submit(data: dict):
         _raise_if_cancelled(prep_id, "worker ping")
 
         _send_event("progress", {"prep_id": prep_id, "message": "Checking custom nodes..."})
-        await _check_node_compatibility(endpoint_id, api_key, workflow)
+        await _check_node_compatibility(endpoint_id, api_key, workflow, settings, bucket, prep_id)
         _raise_if_cancelled(prep_id, "node check")
 
         input_files = await _upload_input_files(settings, bucket, workflow, prep_id)
@@ -969,7 +1060,6 @@ async def cancel_job(request):
     settings = data.get("settings", {})
     job_id = data.get("job_id", "")
 
-    # Cancel the background polling task for this job
     task = _active_tasks.get(job_id)
     if task and not task.done():
         task.cancel()
@@ -991,16 +1081,7 @@ async def cancel_job(request):
 
 @routes.post("/RunOnRunpod/purge-queue")
 async def purge_queue(request):
-    """Cancel every active job and empty the endpoint queue atomically.
-
-    - Marks every tracked prep_id as cancelled so any in-progress submit
-      stops after its current upload.
-    - Calls RunPod's endpoint-wide /purge-queue to clear all queued jobs
-      (note: this affects ALL jobs on the endpoint, not just ours).
-    - Calls /cancel/{job_id} for every running job we track, since
-      purge-queue doesn't interrupt jobs already running on a worker.
-    - Cancels all background polling tasks.
-    """
+    """Cancel every active job and empty the endpoint queue atomically."""
     data = await request.json()
     settings = data.get("settings", {})
     api_key = settings.get("apiKey", "")
@@ -1009,9 +1090,6 @@ async def purge_queue(request):
     if not api_key or not endpoint_id:
         return web.json_response({"error": "API key and endpoint ID required"}, status=400)
 
-    # Mark every known prep as cancelled. Callers send in-progress prep_ids
-    # in the body so we can also cancel preps we haven't seen yet via the
-    # submit route (rare race condition).
     prep_ids = data.get("prep_ids", []) or []
     for pid in prep_ids:
         if pid:
@@ -1021,9 +1099,6 @@ async def purge_queue(request):
     tracked_job_ids = list(_active_tasks.keys())
 
     async with aiohttp.ClientSession() as session:
-        # Cancel tracked running/queued jobs individually. purge-queue only
-        # touches IN_QUEUE jobs, so this is the only way to stop anything
-        # already running on a worker.
         for jid in tracked_job_ids:
             try:
                 async with session.post(
@@ -1034,7 +1109,6 @@ async def purge_queue(request):
             except Exception as e:
                 print(_PREFIX, f"purge-queue: cancel {jid} failed: {e}")
 
-        # Endpoint-wide queue purge.
         try:
             async with session.post(
                 f"https://api.runpod.ai/v2/{endpoint_id}/purge-queue",
@@ -1045,7 +1119,6 @@ async def purge_queue(request):
             print(_PREFIX, f"purge-queue: purge failed: {e}")
             purge_result = {"error": str(e)}
 
-    # Cancel in-process polling tasks so they stop consuming API calls.
     for jid, task in list(_active_tasks.items()):
         if not task.done():
             task.cancel()
@@ -1059,11 +1132,7 @@ async def purge_queue(request):
 
 @routes.post("/RunOnRunpod/check-latency")
 async def check_latency(request):
-    """Measure TCP connect latency to every Runpod S3 datacenter. Streams
-    per-region progress to the frontend via WebSocket events so the modal
-    can fill in its table as results arrive, rather than making the user
-    stare at a spinner for the whole run.
-    """
+    """Measure TCP connect latency to every Runpod S3 datacenter."""
     def _on_start(total: int):
         _send_event("latency_start", {"total": total})
 
@@ -1092,16 +1161,7 @@ async def get_info(_request):
 
 @routes.post("/RunOnRunpod/recover-jobs")
 async def recover_jobs(request):
-    """Re-attach to in-flight jobs after a page reload or ComfyUI restart.
-
-    For each persisted job_id the frontend hands us, query RunPod for
-    its current status. If the job is still IN_QUEUE/IN_PROGRESS and
-    we don't already have a polling task for it, start a fresh one.
-    Recovered jobs run with empty input_files since the original
-    upload context is gone — that means input cleanup won't happen
-    automatically for them, but the workflow output still gets
-    downloaded normally.
-    """
+    """Re-attach to in-flight jobs after a page reload or ComfyUI restart."""
     data = await request.json()
     settings = data.get("settings", {})
     job_ids = data.get("job_ids", []) or []
@@ -1109,12 +1169,6 @@ async def recover_jobs(request):
     api_key = settings.get("apiKey", "")
     endpoint_id = settings.get("endpointId", "")
 
-    # Resolve prep_ids against the in-memory set of preps the backend
-    # is currently working on. If the prep is still active, the
-    # frontend keeps the card and the still-running prep task will
-    # push websocket events to the new page session normally. If the
-    # prep is gone (e.g., ComfyUI restarted), it can never complete,
-    # so the card is dropped.
     preps: list[dict] = []
     for prep_id in prep_ids:
         if not isinstance(prep_id, str) or not prep_id:
@@ -1125,7 +1179,6 @@ async def recover_jobs(request):
             preps.append({"prep_id": prep_id, "state": "lost"})
 
     if not api_key or not endpoint_id:
-        # Without RunPod credentials we can still report prep state.
         return web.json_response({"recovered": [], "preps": preps})
 
     recovered: list[dict] = []
@@ -1135,9 +1188,6 @@ async def recover_jobs(request):
             if not isinstance(job_id, str) or not job_id:
                 continue
 
-            # If we already have a polling task for this job, the
-            # frontend will receive its events normally — just report
-            # the current state without re-attaching.
             existing_task = _active_tasks.get(job_id)
             already_polling = existing_task is not None and not existing_task.done()
 
@@ -1162,8 +1212,6 @@ async def recover_jobs(request):
                 entry["state"] = "completed"
                 output = result.get("output", {}) or {}
                 output_files = output.get("output_files", []) if isinstance(output, dict) else []
-                # Download outputs to local; pass empty input_files
-                # because the original upload context is gone.
                 downloaded = await _download_and_cleanup(settings, output_files, {})
                 entry["files"] = downloaded
             elif status in ("IN_QUEUE", "IN_PROGRESS"):
@@ -1189,11 +1237,7 @@ async def recover_jobs(request):
 
 @routes.post("/RunOnRunpod/check-local-outputs")
 async def check_local_outputs(request):
-    """Return which of the given relative output paths still exist on disk.
-
-    Used by the frontend on page load to filter persisted job cards whose
-    files have since been deleted by the user.
-    """
+    """Return which of the given relative output paths still exist on disk."""
     data = await request.json()
     rel_paths = data.get("files") or []
 
@@ -1214,11 +1258,7 @@ async def check_local_outputs(request):
 
 @routes.post("/RunOnRunpod/delete-local-outputs")
 async def delete_local_outputs(request):
-    """Delete files under ComfyUI's output directory by relative path.
-
-    Paths are clamped to stay within the output directory so a malformed
-    request cannot escape it. Missing files are silently ignored.
-    """
+    """Delete files under ComfyUI's output directory by relative path."""
     data = await request.json()
     rel_paths = data.get("files") or []
 
@@ -1244,8 +1284,6 @@ async def delete_local_outputs(request):
             print(_PREFIX, f"Failed to delete local output {candidate}: {e}")
             errors.append({"file": rel_path, "error": str(e)})
 
-    # Walk up each parent and rmdir while empty, stopping at output_dir.
-    # os.rmdir only succeeds on empty dirs, so unrelated files are safe.
     for start in parent_dirs:
         current = start
         while current != output_dir and current.startswith(output_dir + os.sep):
@@ -1261,11 +1299,7 @@ async def delete_local_outputs(request):
 
 @routes.post("/RunOnRunpod/clean")
 async def clean_storage(request):
-    """Delete all objects under one or more prefixes on the network volume.
-
-    ``folder`` can be ``inputs``, ``outputs``, or ``all``. ``all`` deletes
-    inputs, outputs, **and models** — it's the nuke button.
-    """
+    """Delete all objects under one or more prefixes on the network volume."""
     data = await request.json()
     settings = data.get("settings", {})
     folder = data.get("folder", "")
@@ -1294,4 +1328,4 @@ async def clean_storage(request):
         return web.json_response({"deleted": total_deleted, "per_prefix": per_prefix})
     except Exception as e:
         print(_PREFIX, f"Clean error: {e}")
-        return web.json_response({"error": str(e)}, status=400)
+        return web.json_response({"error": str(e)}, status=400)     
