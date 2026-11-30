@@ -129,7 +129,6 @@ def restart_comfy_and_wait(timeout: int = 180) -> None:
     with open(RESTART_FLAG, "w", encoding="utf-8") as f:
         f.write("restart\n")
 
-    # Даём start.sh время подхватить флаг и погасить старый процесс ComfyUI
     time.sleep(3)
     deadline = time.time() + timeout
     saw_restart = False
@@ -141,7 +140,6 @@ def restart_comfy_and_wait(timeout: int = 180) -> None:
                 time.sleep(2)
                 return
         except requests.RequestException:
-            # Старый ComfyUI упал / перезапускается — ждём подъёма нового
             saw_restart = True
         time.sleep(1)
 
@@ -152,10 +150,13 @@ def _install_requirements_if_present(node_dir: str) -> None:
     req_path = os.path.join(node_dir, "requirements.txt")
     if os.path.isfile(req_path):
         print(f"[RunOnRunpod] Installing requirements from {req_path}")
-        subprocess.run(
-            ["pip", "install", "-r", req_path],
-            check=True,
+        res = subprocess.run(
+            ["pip", "install", "--no-cache-dir", "-r", req_path],
+            capture_output=True,
+            text=True,
         )
+        if res.returncode != 0:
+            print(f"[RunOnRunpod] pip warning/error for {req_path}:\n{res.stderr or res.stdout}")
 
 
 def run_install_nodes(job_input: dict) -> dict:
