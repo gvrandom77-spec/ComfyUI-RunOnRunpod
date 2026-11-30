@@ -45,7 +45,7 @@ jobs:
         id: check
         if: github.event_name == 'schedule'
         run: |
-          if docker manifest inspect docker.io/metebalci/comfyui-runonrunpod:${{ steps.meta.outputs.image_tag }} > /dev/null 2>&1; then
+          if docker manifest inspect docker.io/${{ secrets.DOCKERHUB_USERNAME }}/comfyui-runonrunpod:${{ steps.meta.outputs.image_tag }} > /dev/null 2>&1; then
             echo "exists=true" >> $GITHUB_OUTPUT
             echo "Image already exists, skipping build"
           else
@@ -75,7 +75,7 @@ jobs:
             WORKER_VERSION=${{ steps.meta.outputs.worker_version }}
             PROTOCOL_VERSION=${{ steps.meta.outputs.protocol_version }}
           tags: |
-            metebalci/comfyui-runonrunpod:${{ steps.meta.outputs.image_tag }}
-            metebalci/comfyui-runonrunpod:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/comfyui-runonrunpod:${{ steps.meta.outputs.image_tag }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/comfyui-runonrunpod:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
